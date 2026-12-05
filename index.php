@@ -23,11 +23,14 @@ if (!is_dir($dataDir)) { mkdir($dataDir, 0770, true); }
 $db = new PDO('sqlite:' . $dataDir . '/schedule.sqlite');
 $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
 $db->exec('PRAGMA foreign_keys = ON');
-$db->exec("CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, title TEXT NOT NULL, dates TEXT NOT NULL, created_at TEXT NOT NULL, admin_token_hash TEXT)");
+$db->exec("CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, title TEXT NOT NULL, dates TEXT NOT NULL, created_at TEXT NOT NULL, admin_token_hash TEXT, admin_token TEXT)");
 // Migrate databases created by earlier versions.
 $eventColumns = $db->query('PRAGMA table_info(events)')->fetchAll(PDO::FETCH_ASSOC);
 if (!in_array('admin_token_hash', array_column($eventColumns, 'name'), true)) {
     $db->exec('ALTER TABLE events ADD COLUMN admin_token_hash TEXT');
+}
+if (!in_array('admin_token', array_column($eventColumns, 'name'), true)) {
+    $db->exec('ALTER TABLE events ADD COLUMN admin_token TEXT');
 }
 $db->exec("CREATE TABLE IF NOT EXISTS answers (id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL, name TEXT NOT NULL, values_json TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(event_id,name), FOREIGN KEY(event_id) REFERENCES events(id) ON DELETE CASCADE)");
 
@@ -38,6 +41,12 @@ function text_length(string $s): int {
     return $n === false ? strlen($s) : $n;
 }
 function new_id(): string { return bin2hex(random_bytes(8)); }
+function valid_admin_token(array $event, string $token): bool {
+    if ($token === '') return false;
+    if (!empty($event['admin_token'])) return hash_equals($event['admin_token'], $token);
+    // Keep existing events created before the plaintext-token migration usable.
+    return !empty($event['admin_token_hash']) && hash_equals($event['admin_token_hash'], hash('sha256', $token));
+}
 function csrf(): string { if (empty($_SESSION['csrf'])) $_SESSION['csrf'] = bin2hex(random_bytes(32)); return $_SESSION['csrf']; }
 function check_csrf(): void { if (!hash_equals(csrf(), (string)($_POST['csrf'] ?? ''))) { http_response_code(403); exit('不正なリクエストです。ページを再読み込みしてください。'); } }
 function event_row(PDO $db, string $id): ?array { $s=$db->prepare('SELECT * FROM events WHERE id=?'); $s->execute([$id]); $r=$s->fetch(PDO::FETCH_ASSOC); return $r ?: null; }
@@ -54,15 +63,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } else {
             $id = new_id();
             $adminToken = bin2hex(random_bytes(32));
-            $s=$db->prepare('INSERT INTO events(id,title,dates,created_at,admin_token_hash) VALUES(?,?,?,?,?)');
-            $s->execute([$id,$title,json_encode($dates, JSON_UNESCAPED_UNICODE),date('c'),hash('sha256',$adminToken)]);
+            $s=$db->prepare('INSERT INTO events(id,title,dates,created_at,admin_token_hash,admin_token) VALUES(?,?,?,?,NULL,?)');
+            $s->execute([$id,$title,json_encode($dates, JSON_UNESCAPED_UNICODE),date('c'),$adminToken]);
             header('Location: ?e=' . rawurlencode($id) . '&admin=' . rawurlencode($adminToken)); exit;
         }
     } elseif ($action === 'delete_event') {
         $id = (string)($_POST['event_id'] ?? '');
         $event = event_row($db, $id);
         $token = (string)($_POST['admin_token'] ?? '');
-        if (!$event || empty($event['admin_token_hash']) || !hash_equals($event['admin_token_hash'], hash('sha256', $token))) {
+        if (!$event || !valid_admin_token($event, $token)) {
             http_response_code(403); exit('削除権限がありません。管理用URLを確認してください。');
         }
         // Delete answers explicitly as well as relying on the FK cascade.
@@ -93,7 +102,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $s->execute([$id,$name,json_encode($clean,JSON_UNESCAPED_UNICODE),date('c')]);
             $redirect = '?e=' . rawurlencode($id) . '&saved=1';
             $postedAdminToken = (string)($_POST['admin_token'] ?? '');
-            if (!empty($event['admin_token_hash']) && $postedAdminToken !== '' && hash_equals($event['admin_token_hash'], hash('sha256', $postedAdminToken))) {
+            if (valid_admin_token($event, $postedAdminToken)) {
                 $redirect .= '&admin=' . rawurlencode($postedAdminToken);
             }
             header('Location: ' . $redirect); exit;
@@ -105,7 +114,7 @@ $eventId = (string)($_GET['e'] ?? '');
 $event = $eventId !== '' ? event_row($db,$eventId) : null;
 if ($eventId !== '' && !$event) { http_response_code(404); $notFound=true; }
 $adminToken = (string)($_GET['admin'] ?? '');
-$isAdmin = $event && !empty($event['admin_token_hash']) && $adminToken !== '' && hash_equals($event['admin_token_hash'], hash('sha256', $adminToken));
+$isAdmin = $event && valid_admin_token($event, $adminToken);
 $answers=[];
 if ($event) { $s=$db->prepare('SELECT name,values_json,updated_at FROM answers WHERE event_id=? ORDER BY id'); $s->execute([$eventId]); $answers=$s->fetchAll(PDO::FETCH_ASSOC); }
 $dates = $event ? json_decode($event['dates'],true) : [];
