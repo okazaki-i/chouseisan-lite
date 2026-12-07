@@ -1,8 +1,0 @@
-
-default_permissions = "my-project"
-
-[permissions.my-project]
-extends = "dev"
-
-[permissions.dev.filesystem.":workspace_roots"]
-".git" = "write"
